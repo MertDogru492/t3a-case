@@ -1,0 +1,17 @@
+#!/bin/bash
+# T3A sweep cleanup
+
+set +u
+
+: "${WM_PROJECT_DIR:?OpenFOAM not sourced.}"
+. "${WM_PROJECT_DIR}/bin/tools/CleanFunctions" 2>/dev/null || true
+
+SRC="$(cd "$(dirname "$0")" && pwd)"
+
+rm -rf "$SRC/_work"
+rm -rf "$SRC/results"
+rm -rf "$SRC/plots"
+rm -f "$SRC"/log.*
+find "$SRC" -name "*.png" -delete
+
+echo "[Allclean] Done"

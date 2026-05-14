@@ -1,0 +1,308 @@
+#!/bin/bash
+# ============================================================================
+# T3A flat plate sweep: Re × mesh × turbulence-model
+#
+# Usage:
+#   set +e +u +o pipefail
+#   source /usr/lib/openfoam/openfoam2312/etc/bashrc
+#   cd /path/to/T3A_new
+#   chmod +x Allrun
+#   ./Allrun
+#
+# Tek seferlik kisa test:
+#   RE_LIST="360000" MESH_LIST="medium" MODEL_LIST="kOmegaSSTLM" ./Allrun
+#
+# Tum kombinasyonlar (default):
+#   RE_LIST   = 360000 500000 750000
+#   MESH_LIST = coarse medium fine
+#   MODEL_LIST = kOmegaSSTLM SpalartAllmarasBCM
+#
+# Re=360000 -> U=5.4 m/s (orijinal T3A deneyi)
+# T3A Tu=3.3% -> bypass transition rejimi -> kOmegaSSTLM ve SA-BCM dogru modeller
+# eN method burada UYGUN DEGIL (Tu cok yuksek, bypass mekanizmasi)
+# ============================================================================
+
+# OF bashrc icindeki return 1'ler trap'i tetiklemesin diye strict mode YOK
+set +u
+
+: "${WM_PROJECT_DIR:?OpenFOAM not sourced. Run first: source /usr/lib/openfoam/openfoam2312/etc/bashrc}"
+. "${WM_PROJECT_DIR}/bin/tools/RunFunctions"
+
+# eN library path
+export LD_LIBRARY_PATH="/root/OpenFOAM/root-v2312/platforms/linux64GccDPInt32Opt/lib:${LD_LIBRARY_PATH:-}"
+
+SRC="$(cd "$(dirname "$0")" && pwd)"
+WORK="$SRC/_work"
+RESULTS="$SRC/results"
+
+RE_LIST="${RE_LIST:-360000 500000 750000}"
+MESH_LIST="${MESH_LIST:-coarse medium fine}"
+MODEL_LIST="${MODEL_LIST:-kOmegaSSTLM SpalartAllmarasBCM}"
+END_TIME="${END_TIME:-1000}"
+
+NU="1.5e-5"
+TU="0.033"
+LREF="1.0"
+NUT_RATIO="10"
+
+
+msg() {
+    echo
+    echo "============================================================"
+    echo "$1"
+    echo "============================================================"
+}
+
+
+scale_for() {
+    case "$1" in
+        coarse) echo "0.7" ;;
+        medium) echo "1.0" ;;
+        fine)   echo "1.5" ;;
+        *)      echo "1.0" ;;
+    esac
+}
+
+
+clean_work() {
+    rm -rf "$WORK"
+    mkdir -p "$WORK/system" "$WORK/constant" "$WORK/0"
+
+    cp -a "$SRC/system/." "$WORK/system/"
+    cp -a "$SRC/constant/." "$WORK/constant/"
+    find "$WORK" -name "*Zone.Identifier*" -delete 2>/dev/null
+}
+
+
+setup_initial_fields() {
+    local model="$1"
+    rm -rf "$WORK/0"
+    if [ "$model" = "SpalartAllmarasBCM" ] || [ "$model" = "SpalartAllmaras" ]; then
+        cp -a "$SRC/0.orig_SA" "$WORK/0"
+    else
+        cp -a "$SRC/0.orig" "$WORK/0"
+    fi
+    find "$WORK/0" -name "*Zone.Identifier*" -delete 2>/dev/null
+}
+
+
+update_fields() {
+    local Re="$1"
+    local U k omega nuTildaInf
+    U=$(python3 -c "print($Re * $NU / $LREF)")
+    k=$(python3 -c "print(1.5 * ($TU * $U)**2)")
+    omega=$(python3 -c "print($k / ($NU * $NUT_RATIO))")
+    nuTildaInf=$(python3 -c "print($NU * $NUT_RATIO)")
+
+    python3 - "$WORK/0" "$U" "$k" "$omega" "$nuTildaInf" <<'PY'
+import sys, re, os
+zerodir, U, k, omega, nuT = sys.argv[1:6]
+def patch(path, val, is_vec=False):
+    if not os.path.exists(path): return
+    t = open(path).read()
+    if is_vec:
+        t = re.sub(r'internalField\s+uniform\s+\([^)]*\)',
+                   f'internalField   uniform ({val} 0 0)', t)
+    else:
+        t = re.sub(r'(internalField\s+uniform\s+)[^\s;]+',
+                   lambda m: m.group(1) + val, t)
+    open(path, 'w').write(t)
+
+patch(f"{zerodir}/U", U, is_vec=True)
+patch(f"{zerodir}/k", k)
+patch(f"{zerodir}/omega", omega)
+patch(f"{zerodir}/nuTilda", nuT)
+PY
+
+    # eN.fo icindeki velocityScale ve ReDefault'u Re'ye gore guncelle
+    python3 - "$WORK/system/eN.fo" "$U" "$Re" <<'PY'
+import sys, re, os
+p, U, Re = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(p):
+    sys.exit(0)
+t = open(p).read()
+t = re.sub(r'(velocityScale\s+)[^\s;]+', lambda m: m.group(1) + U, t)
+t = re.sub(r'(ReDefault\s+)[^\s;]+', lambda m: m.group(1) + Re, t)
+open(p, 'w').write(t)
+PY
+
+    echo "[Re=$Re] U=$U  k=$k  omega=$omega  nuTilda_inf=$nuTildaInf"
+}
+
+
+write_eN_fo() {
+    local U="$1"
+    # eN.fo'daki __U_INF__ placeholder'i bu case'in U_inf'i ile degistir
+    if [ -f "$WORK/system/eN.fo" ]; then
+        sed -i "s/__U_INF__/$U/g" "$WORK/system/eN.fo"
+    fi
+}
+
+
+scale_mesh() {
+    local sc="$1"
+    python3 - "$WORK/system/blockMeshDict" "$sc" <<'PY'
+import sys, re
+p, sc = sys.argv[1], float(sys.argv[2])
+t = open(p).read()
+def repl(m):
+    head, nx, ny, nz, tail = m.groups()
+    return f"{head}{max(2,int(round(int(nx)*sc)))} {max(2,int(round(int(ny)*sc)))} {nz}{tail}"
+t = re.sub(r'(hex\s*\([^)]*\)\s*\(\s*)(\d+)\s+(\d+)\s+(\d+)(\s*\))', repl, t)
+open(p, 'w').write(t)
+print(f"[blockMeshDict scaled by {sc}]")
+PY
+}
+
+
+write_turbulenceProperties() {
+    local model="$1"
+    cat > "$WORK/constant/turbulenceProperties" <<EOF
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      turbulenceProperties;
+}
+
+simulationType  RAS;
+
+RAS
+{
+    RASModel    $model;
+    turbulence  on;
+    printCoeffs on;
+}
+EOF
+}
+
+
+write_controlDict() {
+    local model="$1"
+    local libs_line='libs ("libeNTransition.so");'
+
+    if [ "$model" = "SpalartAllmarasBCM" ]; then
+        libs_line='libs ("libeNTransition.so" "libSpalartAllmarasBCM.so");'
+    fi
+
+    cat > "$WORK/system/controlDict" <<EOF
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      controlDict;
+}
+
+application     simpleFoam;
+startFrom       startTime;
+startTime       0;
+stopAt          endTime;
+endTime         $END_TIME;
+deltaT          1;
+writeControl    timeStep;
+writeInterval   500;
+purgeWrite      2;
+writeFormat     ascii;
+writePrecision  6;
+writeCompression off;
+timeFormat      general;
+timePrecision   6;
+runTimeModifiable true;
+
+$libs_line
+
+functions
+{
+    #includeFunc wallShearStress
+    #includeFunc wallShearStressGraph
+    #includeFunc sampleProfiles
+
+    sampleEN
+    {
+        #include "sampleEN"
+    }
+
+    eN
+    {
+        #include "eN.fo"
+    }
+EOF
+
+    if echo "$model" | grep -q "kOmega"; then
+        echo "    #includeFunc kGraph" >> "$WORK/system/controlDict"
+    fi
+
+    echo "}" >> "$WORK/system/controlDict"
+}
+
+
+run_one() {
+    local Re="$1" mesh="$2" model="$3"
+    local tag="Re${Re}_${model}_${mesh}"
+    local out="$RESULTS/$tag"
+
+    msg "RUN $tag"
+
+    clean_work
+    setup_initial_fields "$model"
+    update_fields "$Re"
+    scale_mesh "$(scale_for "$mesh")"
+    write_turbulenceProperties "$model"
+    write_controlDict "$model"
+
+    (
+        cd "$WORK"
+        runApplication blockMesh
+        runApplication checkMesh -allTopology -allGeometry
+        runApplication simpleFoam
+    )
+
+    rm -rf "$out"
+    mkdir -p "$out"
+    cp -a "$WORK/log."* "$out/" 2>/dev/null
+    cp -a "$WORK/postProcessing" "$out/" 2>/dev/null
+    cp -a "$WORK/constant/turbulenceProperties" "$out/" 2>/dev/null
+    cp -a "$WORK/system/blockMeshDict" "$out/" 2>/dev/null
+
+    cat > "$out/CASE_INFO.txt" <<EOF
+Re=$Re
+mesh=$mesh
+mesh_scale=$(scale_for "$mesh")
+model=$model
+nu=$NU
+Tu=$TU
+EOF
+
+    echo "[saved] $out"
+}
+
+
+# === MAIN ===
+msg "T3A SWEEP START"
+echo "SRC        : $SRC"
+echo "WORK       : $WORK"
+echo "RESULTS    : $RESULTS"
+echo "RE_LIST    : $RE_LIST"
+echo "MESH_LIST  : $MESH_LIST"
+echo "MODEL_LIST : $MODEL_LIST"
+echo "END_TIME   : $END_TIME"
+echo "NU         : $NU"
+echo "TU         : $TU"
+
+mkdir -p "$RESULTS"
+
+for Re in $RE_LIST; do
+    for mesh in $MESH_LIST; do
+        for model in $MODEL_LIST; do
+            run_one "$Re" "$mesh" "$model"
+        done
+    done
+done
+
+msg "ALL DONE"
+echo "Results: $RESULTS"
+echo
+echo "To plot comparison:"
+echo "  python3 plot_compare.py"

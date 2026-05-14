@@ -1,0 +1,26 @@
+// eN transition prediction (LASTRAC + Orr-Sommerfeld)
+// Reads BL profiles from postProcessing/sampleEN, computes N(x), Xtr at N=Ncr
+
+type        eNTransition;
+libs        ("libeNTransition.so");
+
+patch       plate;
+profilesDir "$FOAM_CASE/postProcessing/sampleEN";
+
+xStart      0.05;
+Ncr         9.0;
+ReDefault   360000;
+alphaSweep  (0.05 1.0 0.05);
+
+writeFields false;
+
+// Reference scales — Allrun runtime'da bunlari overwrite ediyor
+lengthScale     1.0;
+velocityScale   5.4;
+insertWallPoint true;
+wallPointEpsilon 1e-6;
+
+outputDir "$FOAM_CASE/postProcessing/eNTransition";
+
+executeControl  onEnd;
+writeControl    onEnd;

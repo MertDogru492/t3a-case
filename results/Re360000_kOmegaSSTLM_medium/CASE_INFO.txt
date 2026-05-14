@@ -1,0 +1,6 @@
+Re=360000
+mesh=medium
+mesh_scale=1.0
+model=kOmegaSSTLM
+nu=1.5e-5
+Tu=0.033
